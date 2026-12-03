@@ -83,7 +83,16 @@ def dequantize(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tenso
 )
 @pytest.mark.parametrize("rows", [1, 3, 8])
 @pytest.mark.parametrize(
-    "keys", ["bf16", "bf16_triton", "fp8", "nvfp4", "nvfp4_packed"]
+    "keys",
+    [
+        "bf16",
+        "bf16_triton",
+        "fp8",
+        "fp8_triton",
+        "nvfp4",
+        "nvfp4_triton",
+        "nvfp4_packed",
+    ],
 )
 @torch.inference_mode()
 def test_indexer_scores_match_reference_and_replay(
@@ -93,11 +102,12 @@ def test_indexer_scores_match_reference_and_replay(
     and scores past it stay unwritten. A replay sees new lengths and tables.
     nvfp4_packed: keys and scales are views of one cache, each page's 64 keys
     then their scales."""
-    if not keys.startswith("bf16") and not SM10X:
-        pytest.skip("Off SM10x, keys are BF16 (scored by Triton)")
-    if keys == "bf16_triton":  # the path off SM10x, also on SM10x
+    triton_path = keys.endswith("_triton")
+    if triton_path:  # the path off SM10x, also tested on SM10x
         monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
-        keys = "bf16"
+        keys = keys.removesuffix("_triton")
+    elif not SM10X:
+        pytest.skip("SM10x CuTe path; off SM10x uses the Triton path")
     torch.manual_seed(rows)
     fmt = keys.removesuffix("_packed")
     nvfp4 = fmt == "nvfp4"
@@ -142,9 +152,22 @@ def test_indexer_scores_match_reference_and_replay(
                 query_scale = query_scales[mine]
             expected = dequantize(query[mine], query_scale)
             expected = expected @ dequantize(key, key_scale).T
-            torch.testing.assert_close(
-                scores[mine, :length], expected.float(), rtol=0, atol=0
-            )
+            if triton_path and nvfp4:
+                # W4A8 casts dequantized operands / 6 to E4M3 before FP8 MMA.
+                q_fp8 = (dequantize(query[mine], query_scale).float() / 6.0).to(
+                    torch.float8_e4m3fn
+                )
+                k_fp8 = (dequantize(key, key_scale).float() / 6.0).to(
+                    torch.float8_e4m3fn
+                )
+                expected = (q_fp8.double() @ k_fp8.double().T) * 36.0
+                torch.testing.assert_close(
+                    scores[mine, :length], expected.float(), rtol=1e-5, atol=1e-4
+                )
+            else:
+                torch.testing.assert_close(
+                    scores[mine, :length], expected.float(), rtol=0, atol=0
+                )
 
     def run() -> None:
         indexer_scores(
@@ -488,17 +511,21 @@ def nvfp4_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return scale, (e2m1(blocks * inverse[..., None]) * scale[..., None]).flatten(1)
 
 
-@sm10x_only
+@pytest.mark.parametrize("backend", ["sm10x", "triton"])
 @pytest.mark.parametrize(
     ("tokens", "queries"), [(1, 9), (9, 300), (300, 1), (0, 5), (5, 0)]
 )
 @torch.inference_mode()
 def test_quantize_write_index_qk_nvfp4_matches_reference(
-    tokens: int, queries: int
+    tokens: int, queries: int, backend: str, monkeypatch
 ) -> None:
     """Each written key and query has its blocks of 16 scaled by an E4M3 amax / 6
     and rounded to E2M1. Slots and rows are shuffled, negative ones are skipped,
     and nothing else is written."""
+    if backend == "sm10x" and not SM10X:
+        pytest.skip("requires SM10x")
+    if backend == "triton":
+        monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
     torch.manual_seed(tokens + queries)
     pages, rows = -(-tokens // 64) + 2, queries + 7
     spread = 4 ** torch.randn(tokens + queries, 1, device="cuda")
@@ -579,12 +606,6 @@ def test_quantize_write_index_qk_nvfp4_rejects_bad_inputs(monkeypatch) -> None:
     ):
         with pytest.raises(ValueError, match="key and query must be BF16 or FP16"):
             run(**wrong)
-    monkeypatch.setattr(
-        "flashinfer.sdsa.indexer.get_compute_capability",
-        lambda device: (9, 0),
-    )
-    with pytest.raises(ValueError, match="requires SM10x"):
-        run()
 
 
 @sm10x_only

@@ -75,7 +75,7 @@ def indexer_scores(
         E4M3 ``[pages, 64, 8]`` for NVFP4 keys, paged like the keys. Pages can
         be any multiple of 8 bytes apart. None for BF16 and FP8.
     """
-    from .shapes import DIM, MAX_ROWS, PAGE
+    from .shapes import MAX_ROWS, PAGE
 
     max_context = scores.shape[1]
     batch, width = requests.shape[0], block_table.shape[1]
@@ -89,21 +89,8 @@ def indexer_scores(
     if max_context > PAGE * width:
         raise ValueError("The block table must cover the context capacity")
     if get_compute_capability(query.device)[0] != 10:
-        # The CuTe scorer needs SM10x (tcgen05); elsewhere, a Triton kernel scores
-        # BF16 keys: one program per request group and 64-key page.
-        if (
-            query_scales is not None
-            or key_scales is not None
-            or {query.dtype, key_cache.dtype} != {torch.bfloat16}
-        ):
-            raise ValueError(
-                "Off SM10x, queries and keys must be BF16 (FP8 and NVFP4 need SM10x)"
-            )
-        # The kernel reads DIM-value keys PAGE to a page and contiguous rows.
-        if query.shape[1] != DIM or key_cache.shape[1:] != (PAGE, DIM):
-            raise ValueError(
-                f"Keys must be [pages, {PAGE}, {DIM}] and queries [rows, {DIM}]"
-            )
+        fmt = _check_keys(query, query_scales, key_cache, key_scales)
+        nvfp4 = fmt == "nvfp4"
         strides = (
             query.stride(1),
             key_cache.stride(2),
@@ -111,6 +98,7 @@ def indexer_scores(
             block_table.stride(1),
             context_lengths.stride(0),
             requests.stride(0),
+            *((key_scales.stride(2), query_scales.stride(1)) if nvfp4 else ()),
         )
         if strides != (1,) * len(strides):
             raise ValueError(
@@ -119,12 +107,19 @@ def indexer_scores(
             )
         from .indexer_triton import sdsa_scorer_kernel
 
+        q_sf = query_scales.view(torch.float8_e4m3fn) if nvfp4 else query
+        k_sf = key_scales.view(torch.float8_e4m3fn) if nvfp4 else key_cache
         sdsa_scorer_kernel[(batch, -(-max_context // PAGE))](
             query,
             query.stride(0),
+            q_sf,
+            q_sf.stride(0),
             key_cache,
             key_cache.stride(0),
             key_cache.stride(1),
+            k_sf,
+            k_sf.stride(0),
+            k_sf.stride(1),
             block_table,
             block_table.stride(0),
             context_lengths,
@@ -132,6 +127,7 @@ def indexer_scores(
             scores,
             scores.stride(0),
             ROWS=rows,
+            NVFP4=nvfp4,
         )
         return
     if not is_cute_dsl_experimental_available():
@@ -154,20 +150,16 @@ def indexer_scores(
 FORMATS = {torch.bfloat16: "bf16", torch.float8_e4m3fn: "fp8", torch.uint8: "nvfp4"}
 
 
-def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
-    """Check the key format, then run the scorer in `mode` for `rows` query rows
-    per job. `keys` is (query, query_scales, key_cache, key_scales), and `args`
-    holds the kernel's other arguments."""
-    from ..cute_dsl.launch import argument_kind, compiled
-    from . import indexer_sm100
-    from .indexer_sm100 import (
-        DIM,
-        PACKED_DIM,
-        PAGE,
-        SCALES_PER_KEY,
-    )
+def _check_keys(
+    query: torch.Tensor,
+    query_scales: Optional[torch.Tensor],
+    key_cache: torch.Tensor,
+    key_scales: Optional[torch.Tensor],
+) -> str:
+    """Validate query/key dtypes, scale presence, shapes, and scale dtypes;
+    return the key format name ("bf16", "fp8", or "nvfp4")."""
+    from .shapes import DIM, PAGE
 
-    query, query_scales, key_cache, key_scales = keys
     fmt = FORMATS.get(key_cache.dtype)
     if fmt is None or query.dtype != key_cache.dtype:
         raise ValueError(
@@ -177,23 +169,39 @@ def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
     nvfp4 = fmt == "nvfp4"
     if nvfp4 != (key_scales is not None) or nvfp4 != (query_scales is not None):
         raise ValueError("NVFP4 keys and queries need scales, BF16 and FP8 ones none")
-    dim = PACKED_DIM if nvfp4 else DIM  # elements of key_cache's dtype per key
+    dim = DIM // 2 if nvfp4 else DIM
     if query.shape[1] != dim or key_cache.shape[1:] != (PAGE, dim):
         raise ValueError(
             f"Keys must be [pages, {PAGE}, {dim}] and queries [rows, {dim}]"
         )
+    scales_per_key = DIM // 16
     if nvfp4 and (
-        key_scales.shape != (key_cache.shape[0], PAGE, SCALES_PER_KEY)
-        or query_scales.shape != (query.shape[0], SCALES_PER_KEY)
+        key_scales.shape != (key_cache.shape[0], PAGE, scales_per_key)
+        or query_scales.shape != (query.shape[0], scales_per_key)
     ):
         raise ValueError(
-            f"Scales must be [pages, {PAGE}, {SCALES_PER_KEY}] and [rows, {SCALES_PER_KEY}]"
+            f"Scales must be [pages, {PAGE}, {scales_per_key}] and [rows, {scales_per_key}]"
         )
     scale_dtypes = (torch.float8_e4m3fn, torch.uint8)
     if nvfp4 and (
         key_scales.dtype not in scale_dtypes or query_scales.dtype not in scale_dtypes
     ):
         raise ValueError("NVFP4 scales must be float8_e4m3fn, or their uint8 bytes")
+    return fmt
+
+
+def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
+    """Check the key format, then run the scorer in `mode` for `rows` query rows
+    per job. `keys` is (query, query_scales, key_cache, key_scales), and `args`
+    holds the kernel's other arguments."""
+    from ..cute_dsl.launch import argument_kind, compiled
+    from . import indexer_sm100
+    from .indexer_sm100 import DIM, PACKED_DIM, SCALES_PER_KEY
+
+    query, query_scales, key_cache, key_scales = keys
+    fmt = _check_keys(query, query_scales, key_cache, key_scales)
+    nvfp4 = fmt == "nvfp4"
+    dim = PACKED_DIM if nvfp4 else DIM
     if (
         key_cache.stride()[1:] != (dim, 1)
         or nvfp4
@@ -476,19 +484,9 @@ def quantize_write_index_qk_nvfp4(
     query_scales : torch.Tensor
         float8_e4m3fn ``[rows, 8]``, output: a query's 8 scales go to row ``r``.
     """
-    if not is_cute_dsl_experimental_available():
-        raise RuntimeError("quantize_write_index_qk_nvfp4 needs CuTe DSL 4.7 or newer")
-    from ..cute_dsl.launch import launch
-    from . import indexer_sm100
-    from .indexer_sm100 import (
-        DIM,
-        PACKED_DIM,
-        PAGE,
-        SCALES_PER_KEY,
-        TILE,
-        WRITE_ROWS_PER_CTA,
-    )
+    from .shapes import DIM, PAGE
 
+    PACKED_DIM, SCALES_PER_KEY = DIM // 2, DIM // 16
     if (
         key.shape[1:] != (DIM,)
         or query.shape[1:] != (DIM,)
@@ -522,20 +520,49 @@ def quantize_write_index_qk_nvfp4(
             "key and query must be BF16 or FP16, slots and query_rows int64, "
             "key_cache and packed_query uint8, and the scales float8_e4m3fn"
         )
-    if get_compute_capability(key.device)[0] != 10:
-        raise ValueError("quantize_write_index_qk_nvfp4 requires SM10x")
     rows = key.shape[0] + query.shape[0]
-    if rows:
-        args = (key, slots, query, query_rows, key_cache, key_scales)
-        launch(
-            indexer_sm100.index_qk_write_kernel,
-            (-(-rows // WRITE_ROWS_PER_CTA), 1),
-            TILE,
-            (*args, packed_query, query_scales),
-            (),
-            module="sdsa_indexer",
-            key_files=(indexer_sm100.__file__,),
+    if not rows:
+        return
+    if get_compute_capability(key.device)[0] != 10:
+        from .indexer_triton import sdsa_quantize_write_nvfp4_kernel
+
+        sdsa_quantize_write_nvfp4_kernel[(rows,)](
+            key,
+            key.stride(0),
+            slots,
+            query,
+            query.stride(0),
+            query_rows,
+            key_cache,
+            key_cache.stride(0),
+            key_cache.stride(1),
+            key_scales.view(torch.float8_e4m3fn),
+            key_scales.stride(0),
+            key_scales.stride(1),
+            packed_query,
+            packed_query.stride(0),
+            query_scales.view(torch.float8_e4m3fn),
+            query_scales.stride(0),
+            key.shape[0],
+            PAGE=PAGE,
         )
+        return
+    if not is_cute_dsl_experimental_available():
+        raise RuntimeError("quantize_write_index_qk_nvfp4 needs CuTe DSL 4.7 or newer")
+    from ..cute_dsl.launch import launch
+    from . import indexer_sm100
+    from .indexer_sm100 import TILE, WRITE_ROWS_PER_CTA
+
+    args = (key, slots, query, query_rows, key_cache, key_scales)
+    launch(
+        indexer_sm100.index_qk_write_kernel,
+        (-(-rows // WRITE_ROWS_PER_CTA), 1),
+        TILE,
+        (*args, packed_query, query_scales),
+        (),
+        module="sdsa_indexer",
+        key_files=(indexer_sm100.__file__,),
+    )
 
 
 @flashinfer_api(trace=gather_key_sample_trace)

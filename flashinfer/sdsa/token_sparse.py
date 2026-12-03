@@ -465,10 +465,9 @@ def _nvfp4_cache_dim(paged_kv_cache, kv_cache_sf, v_sf_swizzled: bool) -> int:
         raise ValueError(
             "Expected contiguous token data and HND four-token scale swizzle"
         )
-    if get_compute_capability(k.device)[0] not in (10, 11, 12):
+    if get_compute_capability(k.device)[0] < 9:
         raise NotImplementedError(
-            "NVFP4 to FP8 conversion needs a Blackwell GPU (compute capability "
-            "10.x, 11.x or 12.x)"
+            "NVFP4 to FP8 conversion needs Hopper or newer (compute capability 9.0+)"
         )
     return dim
 
@@ -693,6 +692,7 @@ def gather_nvfp4_kv_cache_by_position(
         return
     k, v = paged_kv_cache
     ks, vs = kv_cache_sf
+    use_ptx = get_compute_capability(k.device)[0] >= 10
     with torch.cuda.device(k.device):
         position_gather_kernel[(rows, top_k // tokens_per_program)](
             k,
@@ -717,6 +717,7 @@ def gather_nvfp4_kv_cache_by_position(
             V_SF_SWIZZLED=v_sf_swizzled,
             REPEAT=requests_per_row,
             HAS_LENGTHS=lengths is not None,
+            USE_PTX=use_ptx,
             num_warps=num_warps,
         )
 
@@ -1023,6 +1024,7 @@ def compact_nvfp4_kv_cache(
         if not groups:
             out[zero_row].zero_()
             return
+        use_ptx = get_compute_capability(k.device)[0] >= 10
         compact_convert_kernel[(tiles, groups)](
             k,
             v,
@@ -1049,5 +1051,6 @@ def compact_nvfp4_kv_cache(
             V_SF_SWIZZLED=v_sf_swizzled,
             HAS_DENSE=has_dense,
             LOOP=loop,
+            USE_PTX=use_ptx,
             num_warps=num_warps,
         )

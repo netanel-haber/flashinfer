@@ -8,9 +8,8 @@ import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] not in (10, 11, 12),
-    reason="NVFP4 to FP8 conversion requires a Blackwell GPU",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="NVFP4 to FP8 conversion requires Hopper or newer (SM90+)",
 )
 same = partial(torch.testing.assert_close, rtol=0, atol=0, equal_nan=True)
 
@@ -632,3 +631,38 @@ def test_compact_nvfp4_without_groups():
     assert bool((tables[1] == 7).all()) and int(seq_lens[1]) == 7
     assert not bool(rows[zero_row].any())
     assert bool((rows[:zero_row] == 0x38).all())
+
+
+def test_nvfp4_portable_decode_matches_reference(monkeypatch):
+    """Force the SM90 portable E2M1 bit-decode path (USE_PTX=False) and check
+    that gather_nvfp4_kv_cache_by_position matches the exact torch reference
+    bit-for-bit."""
+    from flashinfer.sdsa import token_sparse
+
+    monkeypatch.setattr(token_sparse, "get_compute_capability", lambda _: (9, 0))
+    head_dim, top_k, context = 256, 512, 600
+    data, sf, block_table, fp8_ref = _case(2, context, head_dim, True, 42)
+    positions = _positions([120, 400], top_k, context)
+    requests = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    out = torch.empty(
+        2 * top_k, 1, 1, 2 * head_dim, device="cuda", dtype=torch.float8_e4m3fn
+    )
+    tables = torch.empty((2, 2, top_k), dtype=torch.int32, device="cuda")
+    seq_lens = torch.empty((2,), dtype=torch.int32, device="cuda")
+    token_sparse.gather_nvfp4_kv_cache_by_position(
+        tuple(data.unbind(1)),
+        tuple(sf.unbind(1)),
+        positions,
+        requests,
+        block_table,
+        out=out,
+        block_tables=tables,
+        seq_lens=seq_lens,
+    )
+    rows = out.view(torch.uint8).view(2, top_k, 2 * head_dim)
+    for r in range(2):
+        n = int(seq_lens[r])
+        pos = positions[r, :n]
+        page = block_table[r, pos // _PAGE].long()
+        want = fp8_ref[page, :, pos % _PAGE].reshape(n, 2 * head_dim).view(torch.uint8)
+        same(rows[r, :n], want)

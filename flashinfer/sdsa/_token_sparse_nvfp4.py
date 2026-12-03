@@ -51,39 +51,58 @@ def _popcount(words):
 
 
 @triton.jit
-def _e2m1x2_value(packed):
+def _e2m1_nibble_to_f32(nibble):
+    """Portable branchless E2M1 nibble (0..15) -> FP32 decode (exact for all 16
+    codes, including -0.0; no Blackwell PTX)."""
+    sign = (nibble & 8) << 28
+    mag = nibble & 7
+    exp = mag >> 1
+    man = mag & 1
+    normal = ((exp + 126) << 23) | (man << 22)
+    bits = sign | tl.where(mag < 2, man * 0x3F000000, normal)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _e2m1x2_value(packed, USE_PTX: tl.constexpr = True):
     """Both E2M1 codes of each byte (int32 holding 0..255; the low nibble first)
-    as float32, decoded by Blackwell's ``cvt.rn.f16x2.e2m1x2``. Every E2M1 value
-    is exact in float16, so these are the codes' exact values (-0.0 for code 8
-    included)."""
-    return tl.inline_asm_elementwise(
-        asm="""{
-        .reg .b8 code;
-        .reg .b32 pair;
-        .reg .b16 h0, h1;
-        cvt.u8.u32 code, $2;
-        cvt.rn.f16x2.e2m1x2 pair, code;
-        mov.b32 {h0, h1}, pair;
-        cvt.f32.f16 $0, h0;
-        cvt.f32.f16 $1, h1;
-        }""",
-        constraints="=f,=f,r",
-        args=[packed],
-        dtype=(tl.float32, tl.float32),
-        is_pure=True,
-        pack=1,
-    )
+    as float32. Uses Blackwell's ``cvt.rn.f16x2.e2m1x2`` when ``USE_PTX`` is
+    True, and portable bit ops off SM10x (e.g. Hopper)."""
+    if USE_PTX:
+        return tl.inline_asm_elementwise(
+            asm="""{
+            .reg .b8 code;
+            .reg .b32 pair;
+            .reg .b16 h0, h1;
+            cvt.u8.u32 code, $2;
+            cvt.rn.f16x2.e2m1x2 pair, code;
+            mov.b32 {h0, h1}, pair;
+            cvt.f32.f16 $0, h0;
+            cvt.f32.f16 $1, h1;
+            }""",
+            constraints="=f,=f,r",
+            args=[packed],
+            dtype=(tl.float32, tl.float32),
+            is_pure=True,
+            pack=1,
+        )
+    return _e2m1_nibble_to_f32(packed & 0xF), _e2m1_nibble_to_f32((packed >> 4) & 0xF)
 
 
 @triton.jit
 def _e2m1x2_to_fp8(
-    packed, sf, TOKENS: tl.constexpr, DIM: tl.constexpr, out_dtype: tl.constexpr
+    packed,
+    sf,
+    TOKENS: tl.constexpr,
+    DIM: tl.constexpr,
+    out_dtype: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
 ):
     """Packed E2M1 pairs ([TOKENS, DIM // 2] int32; byte b holds dims 2b and
     2b + 1) times their E4M3 block scales (``sf``, [TOKENS, DIM] float32),
     divided by six and rounded to ``out_dtype``. Every conversion path uses this
     helper, so they write the same FP8 bits for the same cache token."""
-    low, high = _e2m1x2_value(packed)
+    low, high = _e2m1x2_value(packed, USE_PTX)
     value = tl.reshape(tl.join(low, high), (TOKENS, DIM))
     return (value * sf / FP8_NORMALIZATION_FACTOR).to(out_dtype)
 
@@ -276,6 +295,7 @@ def _convert_tokens(
     TOKENS: tl.constexpr,
     V_SF_SWIZZLED: tl.constexpr,
     MASK_STORE: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
 ):
     """Convert TOKENS cache tokens (int64 page, token in page) to normalized
     FP8 K then V at out_rows (pointers to [K | V] rows). Tokens that are not
@@ -319,7 +339,9 @@ def _convert_tokens(
             ),
             (TOKENS, DIM),
         )
-        value = _e2m1x2_to_fp8(packed, sf, TOKENS, DIM, out_rows.dtype.element_ty)
+        value = _e2m1x2_to_fp8(
+            packed, sf, TOKENS, DIM, out_rows.dtype.element_ty, USE_PTX
+        )
         if MASK_STORE:
             tl.store(out_rows + side * DIM + dim[None, :], value, mask=live[:, None])
         else:
@@ -347,6 +369,7 @@ def _convert_region_tile(
     DIM: tl.constexpr,
     TOKENS: tl.constexpr,
     V_SF_SWIZZLED: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
 ):
     """Region rows [tile * TOKENS, tile * TOKENS + TOKENS) of a group (first
     row ``offset`` of Out, ``size`` region rows, ``dense`` or union, cache row
@@ -377,6 +400,7 @@ def _convert_region_tile(
         TOKENS,
         V_SF_SWIZZLED,
         True,
+        USE_PTX,
     )
 
 
@@ -407,6 +431,7 @@ def compact_convert_kernel(
     V_SF_SWIZZLED: tl.constexpr,
     HAS_DENSE: tl.constexpr,
     LOOP: tl.constexpr = False,
+    USE_PTX: tl.constexpr = True,
 ):
     """Convert a group's region to normalized FP8 K then V, TOKENS region rows
     per tile: program (t, g) converts tile t of group g, or with LOOP tiles t,
@@ -465,6 +490,7 @@ def compact_convert_kernel(
                 DIM,
                 TOKENS,
                 V_SF_SWIZZLED,
+                USE_PTX,
             )
     elif tile0.to(tl.int64) * TOKENS < size:
         _convert_region_tile(
@@ -487,6 +513,7 @@ def compact_convert_kernel(
             DIM,
             TOKENS,
             V_SF_SWIZZLED,
+            USE_PTX,
         )
 
 
@@ -514,6 +541,7 @@ def position_gather_kernel(
     V_SF_SWIZZLED: tl.constexpr,
     REPEAT: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
 ):
     """FP8 rows from key positions: row r's key j (cache slot
     block_table[request, key // PAGE] * PAGE + key % PAGE) becomes FP8 row
@@ -548,6 +576,7 @@ def position_gather_kernel(
         TOKENS,
         V_SF_SWIZZLED,
         False,
+        USE_PTX,
     )
     for request_copy in tl.static_range(REPEAT):
         out_row = row * REPEAT + request_copy
